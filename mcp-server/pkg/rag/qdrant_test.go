@@ -224,3 +224,37 @@ func TestQdrantExportPoints(t *testing.T) {
 		t.Error("metadata not preserved")
 	}
 }
+
+func newCreateCollectionTestProvider(t *testing.T, status int, body string) *QdrantProvider {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/collections/project_existing" {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return &QdrantProvider{baseURL: srv.URL, client: srv.Client(), vectorDim: 3}
+}
+
+// Re-indexing an existing project calls CreateCollection again, so an
+// "already exists" conflict must not abort the sync.
+func TestQdrantCreateCollectionExistingIsNotAnError(t *testing.T) {
+	provider := newCreateCollectionTestProvider(t, http.StatusConflict,
+		`{"status":{"error":"Wrong input: Collection `+"`project_existing`"+` already exists!"}}`)
+
+	if err := provider.CreateCollection(context.Background(), "existing"); err != nil {
+		t.Fatalf("CreateCollection on existing collection: %v", err)
+	}
+}
+
+func TestQdrantCreateCollectionReturnsOtherErrors(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusInternalServerError} {
+		provider := newCreateCollectionTestProvider(t, status, "boom")
+		if err := provider.CreateCollection(context.Background(), "existing"); err == nil {
+			t.Errorf("CreateCollection with status %d: expected error, got nil", status)
+		}
+	}
+}

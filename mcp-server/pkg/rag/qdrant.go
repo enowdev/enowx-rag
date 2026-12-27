@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,19 @@ type QdrantProvider struct {
 	embedder  EmbeddingClient
 	vectorDim int
 	client    *http.Client
+}
+
+// qdrantStatusError is returned when Qdrant answers with an HTTP error status,
+// so callers can branch on the status code.
+type qdrantStatusError struct {
+	method     string
+	path       string
+	statusCode int
+	body       string
+}
+
+func (e *qdrantStatusError) Error() string {
+	return fmt.Sprintf("qdrant %s %s returned %d: %s", e.method, e.path, e.statusCode, e.body)
 }
 
 // NewQdrantProvider connects to Qdrant via REST API.
@@ -61,6 +75,8 @@ func (p *QdrantProvider) collectionName(projectID string) string {
 	return "project_" + sanitize(projectID)
 }
 
+// CreateCollection creates the project's collection. It is idempotent: an
+// existing collection is left untouched and is not an error.
 func (p *QdrantProvider) CreateCollection(ctx context.Context, projectID string) error {
 	name := p.collectionName(projectID)
 	body := map[string]any{
@@ -69,7 +85,12 @@ func (p *QdrantProvider) CreateCollection(ctx context.Context, projectID string)
 			"distance": "Cosine",
 		},
 	}
-	return p.do(ctx, http.MethodPut, "/collections/"+name+"?wait=true", body, nil)
+	err := p.do(ctx, http.MethodPut, "/collections/"+name+"?wait=true", body, nil)
+	var statusErr *qdrantStatusError
+	if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusConflict {
+		return nil
+	}
+	return err
 }
 
 func (p *QdrantProvider) DeleteCollection(ctx context.Context, projectID string) error {
@@ -452,7 +473,7 @@ func (p *QdrantProvider) do(ctx context.Context, method, path string, body any, 
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("qdrant %s %s returned %d: %s", method, path, resp.StatusCode, string(b))
+		return &qdrantStatusError{method: method, path: path, statusCode: resp.StatusCode, body: string(b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
